@@ -28,8 +28,6 @@
 
 #if HAL_USE_SDC || defined(__DOXYGEN__)
 
-#include "bouncebuffer.h"
-
 /*===========================================================================*/
 /* Driver local definitions.                                                 */
 /*===========================================================================*/
@@ -680,28 +678,96 @@ bool sdc_lld_send_cmd_long_crc(SDCDriver *sdcp, uint8_t cmd, uint32_t arg,
 bool sdc_lld_read_special(SDCDriver *sdcp, uint8_t *buf, size_t bytes,
                           uint8_t cmd, uint32_t arg) {
 
-  if (!bouncebuffer_setup_read(sdcp->bouncebuffer, &buf, bytes)) {
-      return HAL_FAILED;
+  /* PIO path for small special transfers (e.g., CMD6 64 bytes). */
+  osalDbgCheck(bytes <= MMCSD_BLOCK_SIZE);
+
+  sdcp->sdmmc->DTIMER = sdc_lld_get_timeout(sdcp, STM32_SDC_SDMMC_READ_TIMEOUT);
+
+  /* Checks for errors and waits for the card to be ready for reading.*/
+  if (_sdc_wait_for_transfer_state(sdcp)) {
+    return HAL_FAILED;
   }
 
-  if (sdc_lld_prepare_read_bytes(sdcp, buf, bytes))
-    goto error;
+  /* Clear status, no IRQ mask for polled PIO. */
+  sdcp->sdmmc->ICR  = SDMMC_ICR_ALL_FLAGS;
+  sdcp->sdmmc->MASK = 0U;
 
-  if (sdc_lld_send_cmd_short_crc(sdcp, cmd, arg, sdcp->resp) ||
-      MMCSD_R1_ERROR(sdcp->resp[0]))
-    goto error;
+  /* Program transfer length and data path in block mode for 64/32/512 bytes. */
+  sdcp->sdmmc->DLEN  = bytes;
+  {
+    uint32_t dctrl = SDMMC_DCTRL_DTDIR | SDMMC_DCTRL_FIFORST;
+    if (bytes == 64U) {
+      dctrl |= SDMMC_DCTRL_DBLOCKSIZE_2 | SDMMC_DCTRL_DBLOCKSIZE_1; /* 2^6 */
+    } else if (bytes == 32U) {
+      dctrl |= SDMMC_DCTRL_DBLOCKSIZE_2 | SDMMC_DCTRL_DBLOCKSIZE_0; /* 2^5 */
+    } else if (bytes == 512U) {
+      dctrl |= SDMMC_DCTRL_DBLOCKSIZE_3 | SDMMC_DCTRL_DBLOCKSIZE_0; /* 2^9 */
+    }
+    sdcp->sdmmc->DCTRL = dctrl | SDMMC_DCTRL_DTEN;
+  }
 
-  if (sdc_lld_wait_transaction_end(sdcp, 1, sdcp->resp))
-    goto error;
+  /* Issue the command. */
+  if (sdc_lld_send_cmd_short_crc(sdcp, cmd, arg, sdcp->resp) || MMCSD_R1_ERROR(sdcp->resp[0])) {
+    sdc_lld_error_cleanup(sdcp, 1, sdcp->resp);
+    return HAL_FAILED;
+  }
 
-  bouncebuffer_finish_read(sdcp->bouncebuffer, buf, bytes);
+  /* PIO read loop using FIFO not-empty flag. */
+  uint8_t *dst = buf;
+  size_t remaining = bytes;
+  systime_t t_start = osalOsGetSystemTimeX();
+  systime_t t_deadline = osalTimeAddX(t_start, OSAL_MS2I(50));
+  while (remaining > 0U) {
+    uint32_t sta = sdcp->sdmmc->STA;
+    if (sta & (SDMMC_STA_DTIMEOUT | SDMMC_STA_DCRCFAIL | SDMMC_STA_RXOVERR)) {
+      sdc_lld_collect_errors(sdcp, sta);
+      sdc_lld_error_cleanup(sdcp, 1, sdcp->resp);
+      return HAL_FAILED;
+    }
+    if ((sta & SDMMC_STA_RXFIFOE) == 0U) {
+      uint32_t w = sdcp->sdmmc->FIFO;
+      if (remaining >= 4U) {
+        *(uint32_t *)dst = w;
+        dst += 4U;
+        remaining -= 4U;
+      } else {
+        while (remaining > 0U) {
+          *dst++ = (uint8_t)w;
+          w >>= 8;
+          remaining--;
+        }
+      }
+      /* extend deadline slightly on progress */
+      t_deadline = osalTimeAddX(osalOsGetSystemTimeX(), OSAL_MS2I(50));
+    } else {
+      if (!osalTimeIsInRangeX(osalOsGetSystemTimeX(), t_start, t_deadline)) {
+        sdcp->errors |= SDC_DATA_TIMEOUT;
+        sdc_lld_error_cleanup(sdcp, 1, sdcp->resp);
+        return HAL_FAILED;
+      }
+      continue;
+    }
+  }
+
+  /* Wait for DATAEND flag then clear status. */
+  t_start = osalOsGetSystemTimeX();
+  t_deadline = osalTimeAddX(t_start, OSAL_MS2I(50));
+  while ((sdcp->sdmmc->STA & SDMMC_STA_DATAEND) == 0U) {
+    uint32_t sta = sdcp->sdmmc->STA;
+    if (sta & (SDMMC_STA_DTIMEOUT | SDMMC_STA_DCRCFAIL | SDMMC_STA_RXOVERR)) {
+      sdc_lld_collect_errors(sdcp, sta);
+      sdc_lld_error_cleanup(sdcp, 1, sdcp->resp);
+      return HAL_FAILED;
+    }
+    if (!osalTimeIsInRangeX(osalOsGetSystemTimeX(), t_start, t_deadline)) {
+      sdcp->errors |= SDC_DATA_TIMEOUT;
+      sdc_lld_error_cleanup(sdcp, 1, sdcp->resp);
+      return HAL_FAILED;
+    }
+  }
+  sdcp->sdmmc->ICR = SDMMC_ICR_DATAENDC | SDMMC_ICR_DCRCFAILC | SDMMC_ICR_DTIMEOUTC | SDMMC_ICR_RXOVERRC;
 
   return HAL_SUCCESS;
-
-error:
-  bouncebuffer_finish_read(sdcp->bouncebuffer, buf, bytes);
-  sdc_lld_error_cleanup(sdcp, 1, sdcp->resp);
-  return HAL_FAILED;
 }
 
 /**
@@ -729,10 +795,6 @@ bool sdc_lld_read_aligned(SDCDriver *sdcp, uint32_t startblk,
   if (_sdc_wait_for_transfer_state(sdcp))
     return HAL_FAILED;
 
-  if (!bouncebuffer_setup_read(sdcp->bouncebuffer, &buf, blocks * MMCSD_BLOCK_SIZE)) {
-      return HAL_FAILED;
-  }
-
   /* Prepares IDMA.*/
   sdcp->sdmmc->IDMABASE0 = (uint32_t)buf;
   sdcp->sdmmc->IDMACTRL  = SDMMC_IDMA_IDMAEN;
@@ -758,12 +820,9 @@ bool sdc_lld_read_aligned(SDCDriver *sdcp, uint32_t startblk,
   if (sdc_lld_wait_transaction_end(sdcp, blocks, sdcp->resp) == true)
     goto error;
 
-  bouncebuffer_finish_read(sdcp->bouncebuffer, buf, blocks * MMCSD_BLOCK_SIZE);
-
   return HAL_SUCCESS;
 
 error:
-  bouncebuffer_finish_read(sdcp->bouncebuffer, buf, blocks * MMCSD_BLOCK_SIZE);
   sdc_lld_error_cleanup(sdcp, blocks, sdcp->resp);
   return HAL_FAILED;
 }
@@ -793,10 +852,6 @@ bool sdc_lld_write_aligned(SDCDriver *sdcp, uint32_t startblk,
   if (_sdc_wait_for_transfer_state(sdcp))
     return HAL_FAILED;
 
-  if (!bouncebuffer_setup_write(sdcp->bouncebuffer, &buf, blocks * MMCSD_BLOCK_SIZE)) {
-      return HAL_FAILED;
-  }
-
   /* Prepares IDMA.*/
   sdcp->sdmmc->IDMABASE0 = (uint32_t)buf;
   sdcp->sdmmc->IDMACTRL  = SDMMC_IDMA_IDMAEN;
@@ -821,12 +876,9 @@ bool sdc_lld_write_aligned(SDCDriver *sdcp, uint32_t startblk,
   if (sdc_lld_wait_transaction_end(sdcp, blocks, sdcp->resp) == true)
     goto error;
 
-  bouncebuffer_finish_write(sdcp->bouncebuffer, buf);
-
   return HAL_SUCCESS;
 
 error:
-  bouncebuffer_finish_write(sdcp->bouncebuffer, buf);
   sdc_lld_error_cleanup(sdcp, blocks, sdcp->resp);
   return HAL_FAILED;
 }
